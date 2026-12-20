@@ -4,24 +4,24 @@ import matplotlib.pyplot as plt
 from ortools.sat.python import cp_model
 
 
-
+# ==========================================
 # 1. INFRASTRUCTURE & TRAIN DATA MODELS
-
+# ==========================================
 
 @dataclass
 class Station:
     id: str
     name: str
-    platforms: int  
+    platforms: int
 
 
 @dataclass
 class TrackSegment:
     from_station: str
     to_station: str
-    travel_time: int      
-    is_single_track: bool 
-    headway: int           
+    travel_time: int
+    is_single_track: bool
+    headway: int
 
 
 class RailwayNetwork:
@@ -33,41 +33,41 @@ class RailwayNetwork:
         self.stations[station_id] = Station(station_id, name, platforms)
 
     def add_segment(self, u: str, v: str, travel_time: int, is_single_track: bool = True, headway: int = 3):
+        self.segments.pop((v, u), None)
         self.segments[(u, v)] = TrackSegment(u, v, travel_time, is_single_track, headway)
-        # If single-track, the reverse direction shares the exact same physical track
-        if is_single_track:
-            self.segments[(v, u)] = TrackSegment(v, u, travel_time, is_single_track, headway)
+        self.segments[(v, u)] = TrackSegment(v, u, travel_time, is_single_track, headway)
 
 
 @dataclass
 class Train:
     id: str
     name: str
-    route: List[str]           
-    earliest_departure: int    
+    route: List[str]
+    earliest_departure: int     # Minutes from midnight (480 = 08:00)
     latest_departure: int
-    min_dwell: int = 2        
-    max_dwell: int = 15       
-    speed_factor: float = 1.0  
+    min_dwell: int = 2
+    max_dwell: int = 15
+    speed_factor: float = 1.0
+    priority: int = 1           # Higher = solver avoids delaying this train
 
     def get_segments(self) -> List[Tuple[str, str]]:
         return [(self.route[i], self.route[i + 1]) for i in range(len(self.route) - 1)]
 
 
+# ==========================================
 # 2. CP-SAT CSP SOLVER ENGINE
+# ==========================================
 
 class TimetablingSolver:
     def __init__(self, network: RailwayNetwork, trains: List[Train], horizon: int = 1440):
         self.network = network
         self.trains = trains
-        self.horizon = horizon 
+        self.horizon = horizon
         self.model = cp_model.CpModel()
-        
         self.arrivals: Dict[tuple, cp_model.IntVar] = {}
         self.departures: Dict[tuple, cp_model.IntVar] = {}
 
     def build_model(self):
-        # 1. Create Arrival, Departure, and Journey Constraints per Train
         for train in self.trains:
             for idx, st_id in enumerate(train.route):
                 arr = self.model.NewIntVar(0, self.horizon, f"arr_{train.id}_{st_id}")
@@ -85,7 +85,6 @@ class TimetablingSolver:
                     self.model.Add(dep >= arr + train.min_dwell)
                     self.model.Add(dep <= arr + train.max_dwell)
 
-            # Segment running times
             for u, v in train.get_segments():
                 seg = self.network.segments[(u, v)]
                 run_time = round(seg.travel_time * train.speed_factor)
@@ -108,10 +107,9 @@ class TimetablingSolver:
                     if matches_track:
                         start_var = self.departures[(train.id, t_u)]
                         end_var = self.arrivals[(train.id, t_v)]
-                        
                         duration = self.model.NewIntVar(0, self.horizon, f"dur_{train.id}_{t_u}_{t_v}")
                         self.model.Add(duration == (end_var - start_var) + seg.headway)
-                        
+
                         interval = self.model.NewIntervalVar(
                             start_var, duration, end_var + seg.headway, f"int_{train.id}_{t_u}_{t_v}"
                         )
@@ -120,59 +118,55 @@ class TimetablingSolver:
             if len(track_intervals) > 1:
                 self.model.AddNoOverlap(track_intervals)
 
-        # 3. Station Platform Capacity Constraints
         for st_id, station in self.network.stations.items():
             station_intervals = []
             demands = []
             for train in self.trains:
-                if st_id in train.route:
-                    if st_id != train.route[0] and st_id != train.route[-1]:
-                        arr = self.arrivals[(train.id, st_id)]
-                        dep = self.departures[(train.id, st_id)]
-                        dur = self.model.NewIntVar(0, self.horizon, f"dwell_{train.id}_{st_id}")
-                        self.model.Add(dur == dep - arr)
-                        
-                        interval = self.model.NewIntervalVar(arr, dur, dep, f"st_int_{train.id}_{st_id}")
-                        station_intervals.append(interval)
-                        demands.append(1)
+                if st_id in train.route and st_id != train.route[0] and st_id != train.route[-1]:
+                    arr = self.arrivals[(train.id, st_id)]
+                    dep = self.departures[(train.id, st_id)]
+                    dur = self.model.NewIntVar(0, self.horizon, f"dwell_{train.id}_{st_id}")
+                    self.model.Add(dur == dep - arr)
+
+                    interval = self.model.NewIntervalVar(arr, dur, dep, f"st_int_{train.id}_{st_id}")
+                    station_intervals.append(interval)
+                    demands.append(1)
 
             if len(station_intervals) > station.platforms:
                 self.model.AddCumulative(station_intervals, demands, station.platforms)
 
-        # 4.Minimize total journey time + departure delays
-        total_travel_time = sum(
-            self.arrivals[(t.id, t.route[-1])] - t.earliest_departure
+        # Priority-weighted objective
+        total_weighted_time = sum(
+            t.priority * (self.arrivals[(t.id, t.route[-1])] - t.earliest_departure)
             for t in self.trains
         )
-        self.model.Minimize(total_travel_time)
+        self.model.Minimize(total_weighted_time)
 
-    def solve(self) -> Dict[str, List[dict]]:
+    def solve(self):
         self.build_model()
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = 30.0
         status = solver.Solve(self.model)
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            raise RuntimeError("No conflict-free timetable found! Try relaxing constraints or adding passing loops.")
+            return None, solver.StatusName(status), 0
 
-        print(f"Solution Status: {solver.StatusName(status)} | Objective Cost: {solver.ObjectiveValue()} mins")
-        
         schedule = {}
         for train in self.trains:
             stops = []
             for st_id in train.route:
-                arr_val = solver.Value(self.arrivals[(train.id, st_id)])
-                dep_val = solver.Value(self.departures[(train.id, st_id)])
                 stops.append({
                     "station": st_id,
-                    "arrival": arr_val,
-                    "departure": dep_val
+                    "arrival": solver.Value(self.arrivals[(train.id, st_id)]),
+                    "departure": solver.Value(self.departures[(train.id, st_id)])
                 })
             schedule[train.id] = stops
-        return schedule
+        return schedule, solver.StatusName(status), solver.ObjectiveValue()
 
 
-# 3. VISUALIZATION & HELPERS
+# ==========================================
+# 3. HELPER & VISUALIZATION FUNCTIONS
+# ==========================================
 
 def format_time(minutes: int) -> str:
     h = (minutes // 60) % 24
@@ -180,13 +174,19 @@ def format_time(minutes: int) -> str:
     return f"{h:02d}:{m:02d}"
 
 
-def plot_timetable(schedule: Dict[str, List[dict]], station_order: List[str]):
+def parse_time(time_str: str) -> int:
+    """Converts 'HH:MM' into minutes from midnight."""
+    parts = time_str.strip().split(":")
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def plot_timetable(schedule: Dict[str, List[dict]], network: RailwayNetwork, station_order: List[str]):
     station_y = {st: idx for idx, st in enumerate(station_order)}
-    
+    labels = [f"{st} ({network.stations[st].name})" for st in station_order]
+
     plt.figure(figsize=(11, 6))
     for train_id, stops in schedule.items():
-        times = []
-        y_vals = []
+        times, y_vals = [], []
         for stop in stops:
             y = station_y[stop["station"]]
             times.append(stop["arrival"])
@@ -194,13 +194,14 @@ def plot_timetable(schedule: Dict[str, List[dict]], station_order: List[str]):
             if stop["departure"] != stop["arrival"]:
                 times.append(stop["departure"])
                 y_vals.append(y)
-                
-        plt.plot(times, y_vals, marker="o", linewidth=2, label=train_id)
 
-    plt.yticks(range(len(station_order)), station_order)
+        style = "--" if "FRT" in train_id.upper() else "-"
+        plt.plot(times, y_vals, marker="o", linestyle=style, linewidth=2, label=train_id)
+
+    plt.yticks(range(len(station_order)), labels)
     ax = plt.gca()
     ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: format_time(int(x))))
-    
+
     plt.xlabel("Time of Day")
     plt.ylabel("Stations")
     plt.title("Conflict-Free Train Timetable (Time-Space Diagram)")
@@ -210,41 +211,170 @@ def plot_timetable(schedule: Dict[str, List[dict]], station_order: List[str]):
     plt.show()
 
 
-# 4. MAIN EXECUTION
+# ==========================================
+# 4. INTERACTIVE CLI APPLICATION
+# ==========================================
 
-def main():
-    # 1. Build Railway Network (A <-> B <-> C <-> D)
+def create_default_scenario():
     net = RailwayNetwork()
     net.add_station("A", "Central Terminal", platforms=4)
-    net.add_station("B", "Oakwood Passing Loop", platforms=2)
+    net.add_station("B", "Oakwood Loop", platforms=2)
     net.add_station("C", "Riverdale Junction", platforms=2)
     net.add_station("D", "Harbor Station", platforms=4)
 
-    # Single-track segments between stations
     net.add_segment("A", "B", travel_time=15, is_single_track=True, headway=3)
     net.add_segment("B", "C", travel_time=20, is_single_track=True, headway=3)
     net.add_segment("C", "D", travel_time=12, is_single_track=True, headway=3)
 
-    # 2. Define Competing Trains
     trains = [
-        Train("EXP_101", "Morning Express", ["A", "B", "C", "D"], earliest_departure=480, latest_departure=500, speed_factor=0.8),
-        Train("REG_102", "Local Eastbound", ["A", "B", "C", "D"], earliest_departure=485, latest_departure=520, speed_factor=1.0),
-        Train("EXP_201", "Harbor Express",  ["D", "C", "B", "A"], earliest_departure=482, latest_departure=510, speed_factor=0.8),
-        Train("FRT_301", "Heavy Freight",   ["D", "C", "B", "A"], earliest_departure=475, latest_departure=530, speed_factor=1.4, max_dwell=25),
+        Train("EXP_101", "Morning Express", ["A", "B", "C", "D"], 480, 505, min_dwell=0, speed_factor=0.8, priority=5),
+        Train("REG_102", "Local Eastbound", ["A", "B", "C", "D"], 485, 530, min_dwell=2, speed_factor=1.0, priority=2),
+        Train("EXP_201", "Harbor Express",  ["D", "C", "B", "A"], 482, 515, min_dwell=0, speed_factor=0.8, priority=5),
+        Train("FRT_301", "Heavy Freight",   ["D", "C", "B", "A"], 475, 540, min_dwell=2, max_dwell=30, speed_factor=1.4, priority=1),
     ]
+    return net, trains, ["A", "B", "C", "D"]
 
-    # 3. Solve CSP
+
+def interactive_add_train(trains: List[Train], station_order: List[str]):
+    print("\n--- Add a New Train ---")
+    t_id = input("Train ID (e.g., EXP_105 or FRT_302): ").strip().upper()
+    if any(t.id == t_id for t in trains):
+        print("[!] A train with that ID already exists.")
+        return
+
+    direction = input("Direction? [1] Eastbound (A -> D)  [2] Westbound (D -> A): ").strip()
+    route = list(station_order) if direction != "2" else list(reversed(station_order))
+
+    t_type = input("Train Type? [1] Express (Fast, Priority 5)  [2] Regional (Normal, Priority 2)  [3] Freight (Slow, Priority 1): ").strip()
+    if t_type == "1":
+        speed, priority, min_d = 0.8, 5, 0
+    elif t_type == "3":
+        speed, priority, min_d = 1.4, 1, 2
+    else:
+        speed, priority, min_d = 1.0, 2, 2
+
+    dep_str = input("Earliest Departure Time (HH:MM, e.g., 08:15): ").strip()
+    try:
+        earliest = parse_time(dep_str)
+    except ValueError:
+        print("[!] Invalid time format. Use HH:MM.")
+        return
+
+    window = int(input("Max departure flexibility in minutes (e.g., 30): ").strip() or "30")
+    trains.append(Train(t_id, f"Custom_{t_id}", route, earliest, earliest + window, min_dwell=min_d, max_dwell=30, speed_factor=speed, priority=priority))
+    print(f"[OK] Added {t_id} ({' -> '.join(route)}) starting at {format_time(earliest)}.")
+
+
+def interactive_toggle_track(net: RailwayNetwork):
+    print("\n--- Track Segments ---")
+    pairs = [("A", "B"), ("B", "C"), ("C", "D")]
+    for idx, (u, v) in enumerate(pairs, 1):
+        seg = net.segments[(u, v)]
+        mode = "SINGLE-TRACK (Conflict prone)" if seg.is_single_track else "DOUBLE-TRACK (Parallel)"
+        print(f"  [{idx}] {u} <-> {v} | Travel: {seg.travel_time}m | Mode: {mode}")
+
+    choice = input("Select segment number to toggle Single/Double track (or Enter to cancel): ").strip()
+    if choice in ("1", "2", "3"):
+        u, v = pairs[int(choice) - 1]
+        seg = net.segments[(u, v)]
+        new_mode = not seg.is_single_track
+        net.add_segment(u, v, seg.travel_time, is_single_track=new_mode, headway=seg.headway)
+        print(f"[OK] {u} <-> {v} is now {'SINGLE-TRACK' if new_mode else 'DOUBLE-TRACK'}.")
+
+
+def interactive_delay_train(trains: List[Train]):
+    print("\n--- Inject Departure Delay ---")
+    for idx, t in enumerate(trains, 1):
+        print(f"  [{idx}] {t.id} (Current Earliest Dep: {format_time(t.earliest_departure)})")
+    choice = input("Select train number to delay: ").strip()
+    if choice.isdigit() and 1 <= int(choice) <= len(trains):
+        train = trains[int(choice) - 1]
+        mins = int(input(f"Delay {train.id} by how many minutes? "))
+        train.earliest_departure += mins
+        train.latest_departure += mins
+        print(f"[OK] {train.id} delayed by {mins}m. New earliest departure: {format_time(train.earliest_departure)}.")
+
+
+def run_and_print(net: RailwayNetwork, trains: List[Train]):
+    print("\nSolving CSP model...")
     solver = TimetablingSolver(net, trains)
-    schedule = solver.solve()
+    schedule, status, obj = solver.solve()
 
-    # 4. Print Timetable
-    for train_id, stops in schedule.items():
-        print(f"\n--- {train_id} ---")
+    if schedule is None:
+        print(f"\n[FAILED] Solver Status: {status}. Constraints are too tight! Try widening departure windows or adding double-track.")
+        return None
+
+    print(f"\n=======================================================")
+    print(f" Status: {status} | Weighted Delay Cost: {obj:.0f}")
+    print(f"=======================================================")
+    for train in trains:
+        stops = schedule[train.id]
+        start_delay = stops[0]["departure"] - train.earliest_departure
+        wait_time = sum(s["departure"] - s["arrival"] for s in stops[1:-1])
+        print(f"\n[{train.id}] (Priority {train.priority} | Start Delay: +{start_delay}m | En-route Wait: {wait_time}m)")
         for s in stops:
-            print(f"  Station {s['station']}: Arr {format_time(s['arrival'])} | Dep {format_time(s['departure'])}")
+            dwell = s["departure"] - s["arrival"]
+            note = f"  <-- Held {dwell}m" if dwell > 0 and s != stops[0] and s != stops[-1] else ""
+            print(f"   Station {s['station']}: Arr {format_time(s['arrival'])} | Dep {format_time(s['departure'])}{note}")
+    return schedule
 
-    # 5. Visualize
-    plot_timetable(schedule, ["A", "B", "C", "D"])
+
+def main():
+    net, trains, station_order = create_default_scenario()
+    last_schedule = run_and_print(net, trains)
+
+    while True:
+        print("\n-------------------------------------------------------")
+        print(" INTERACTIVE TRAIN DISPATCHER MENU")
+        print("-------------------------------------------------------")
+        print("  1. Show Time-Space Chart (Pop-up Graph)")
+        print("  2. Add a New Train")
+        print("  3. Remove a Train")
+        print("  4. Toggle Single-Track / Double-Track Segment")
+        print("  5. Inject a Delay into a Train")
+        print("  6. Reset to Default Scenario")
+        print("  0. Exit")
+
+        choice = input("\nEnter your choice (0-6): ").strip()
+
+        if choice == "1":
+            if last_schedule:
+                plot_timetable(last_schedule, net, station_order)
+            else:
+                print("[!] No valid schedule to plot right now.")
+
+        elif choice == "2":
+            interactive_add_train(trains, station_order)
+            last_schedule = run_and_print(net, trains)
+
+        elif choice == "3":
+            for idx, t in enumerate(trains, 1):
+                print(f"  [{idx}] {t.id}")
+            rem = input("Select train number to remove: ").strip()
+            if rem.isdigit() and 1 <= int(rem) <= len(trains):
+                removed = trains.pop(int(rem) - 1)
+                print(f"[OK] Removed {removed.id}.")
+                if trains:
+                    last_schedule = run_and_print(net, trains)
+
+        elif choice == "4":
+            interactive_toggle_track(net)
+            last_schedule = run_and_print(net, trains)
+
+        elif choice == "5":
+            interactive_delay_train(trains)
+            last_schedule = run_and_print(net, trains)
+
+        elif choice == "6":
+            net, trains, station_order = create_default_scenario()
+            print("[OK] Scenario reset.")
+            last_schedule = run_and_print(net, trains)
+
+        elif choice == "0":
+            print("Exiting Train Timetable Solver. Goodbye!")
+            break
+        else:
+            print("[!] Invalid option, please enter 0-6.")
 
 
 if __name__ == "__main__":
