@@ -1,12 +1,11 @@
+import csv
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 from ortools.sat.python import cp_model
 
 
-# ==========================================
 # 1. INFRASTRUCTURE & TRAIN DATA MODELS
-# ==========================================
 
 @dataclass
 class Station:
@@ -35,7 +34,11 @@ class RailwayNetwork:
     def add_segment(self, u: str, v: str, travel_time: int, is_single_track: bool = True, headway: int = 3):
         self.segments.pop((v, u), None)
         self.segments[(u, v)] = TrackSegment(u, v, travel_time, is_single_track, headway)
-        self.segments[(v, u)] = TrackSegment(v, u, travel_time, is_single_track, headway)
+        if is_single_track:
+            self.segments[(v, u)] = TrackSegment(v, u, travel_time, is_single_track, headway)
+        else:
+            # Double track: independent tracks in both directions
+            self.segments[(v, u)] = TrackSegment(v, u, travel_time, is_single_track, headway)
 
 
 @dataclass
@@ -43,20 +46,18 @@ class Train:
     id: str
     name: str
     route: List[str]
-    earliest_departure: int     # Minutes from midnight (480 = 08:00)
+    earliest_departure: int    
     latest_departure: int
     min_dwell: int = 2
     max_dwell: int = 15
     speed_factor: float = 1.0
-    priority: int = 1           # Higher = solver avoids delaying this train
+    priority: int = 1          
 
     def get_segments(self) -> List[Tuple[str, str]]:
         return [(self.route[i], self.route[i + 1]) for i in range(len(self.route) - 1)]
 
 
-# ==========================================
 # 2. CP-SAT CSP SOLVER ENGINE
-# ==========================================
 
 class TimetablingSolver:
     def __init__(self, network: RailwayNetwork, trains: List[Train], horizon: int = 1440):
@@ -164,9 +165,7 @@ class TimetablingSolver:
         return schedule, solver.StatusName(status), solver.ObjectiveValue()
 
 
-# ==========================================
 # 3. HELPER & VISUALIZATION FUNCTIONS
-# ==========================================
 
 def format_time(minutes: int) -> str:
     h = (minutes // 60) % 24
@@ -178,6 +177,17 @@ def parse_time(time_str: str) -> int:
     """Converts 'HH:MM' into minutes from midnight."""
     parts = time_str.strip().split(":")
     return int(parts[0]) * 60 + int(parts[1])
+
+
+def export_to_csv(schedule: Dict[str, List[dict]], filename: str = "timetable.csv"):
+    with open(filename, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Train ID", "Station", "Arrival", "Departure", "Wait (mins)"])
+        for train_id, stops in schedule.items():
+            for s in stops:
+                wait = s["departure"] - s["arrival"]
+                writer.writerow([train_id, s["station"], format_time(s["arrival"]), format_time(s["departure"]), wait])
+    print(f"\n[OK] Timetable exported to '{filename}'.")
 
 
 def plot_timetable(schedule: Dict[str, List[dict]], network: RailwayNetwork, station_order: List[str]):
@@ -211,9 +221,7 @@ def plot_timetable(schedule: Dict[str, List[dict]], network: RailwayNetwork, sta
     plt.show()
 
 
-# ==========================================
 # 4. INTERACTIVE CLI APPLICATION
-# ==========================================
 
 def create_default_scenario():
     net = RailwayNetwork()
@@ -332,10 +340,11 @@ def main():
         print("  3. Remove a Train")
         print("  4. Toggle Single-Track / Double-Track Segment")
         print("  5. Inject a Delay into a Train")
-        print("  6. Reset to Default Scenario")
+        print("  6. Export Timetable to CSV")
+        print("  7. Reset to Default Scenario")
         print("  0. Exit")
 
-        choice = input("\nEnter your choice (0-6): ").strip()
+        choice = input("\nEnter your choice (0-7): ").strip()
 
         if choice == "1":
             if last_schedule:
@@ -366,6 +375,12 @@ def main():
             last_schedule = run_and_print(net, trains)
 
         elif choice == "6":
+            if last_schedule:
+                export_to_csv(last_schedule)
+            else:
+                print("[!] Nothing to export.")
+
+        elif choice == "7":
             net, trains, station_order = create_default_scenario()
             print("[OK] Scenario reset.")
             last_schedule = run_and_print(net, trains)
@@ -374,7 +389,7 @@ def main():
             print("Exiting Train Timetable Solver. Goodbye!")
             break
         else:
-            print("[!] Invalid option, please enter 0-6.")
+            print("[!] Invalid option, please enter 0-7.")
 
 
 if __name__ == "__main__":
